@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""nvidia-smi compatibility shim for 1Panel v1 on AMD (amdgpu) systems.
+
+1Panel v1 detects GPUs with `which nvidia-smi` and parses the output of
+`nvidia-smi -q -x` (nvidia-smi v11/v12 XML schema).  It has no AMD backend.
+
+This shim implements ONLY that one command and reports real telemetry read
+from the amdgpu sysfs interface.  Every other invocation exits non-zero so
+that CUDA/Ollama/PyTorch and similar software will NOT mistake this machine
+for one with an NVIDIA GPU.
+
+It is meant to be installed into a dedicated directory that is prepended to
+the PATH of the 1panel.service unit only (see install.sh), not into the
+system-wide PATH.
+"""
+
+import glob
+import os
+import platform
+import sys
+import time
+from xml.sax.saxutils import escape
+
+PRODUCT_NAMES = {
+    "0x1636": "AMD Radeon Vega 8 Graphics (Renoir)",
+    "0x1637": "AMD Radeon Vega 6 Graphics (Renoir)",
+    "0x1638": "AMD Radeon Vega 3 Graphics (Renoir)",
+    "0x163f": "AMD Radeon Graphics (Renoir)",
+    "0x15dd": "AMD Radeon Vega 8 Graphics (Raven Ridge)",
+    "0x15d8": "AMD Radeon Vega 11 Graphics (Raven Ridge)",
+    "0x73bf": "AMD Radeon RX 7900 XTX",
+    "0x73a0": "AMD Radeon RX 6900 XT",
+    "0x73af": "AMD Radeon RX 6800 XT",
+    "0x731f": "AMD Radeon RX 6700 XT",
+    "0x7340": "AMD Radeon RX 7600",
+}
+
+
+def read_text(path):
+    try:
+        with open(path, "r") as fh:
+            return fh.read().strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def read_int(path):
+    value = read_text(path)
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def read_first(paths):
+    for path in paths:
+        value = read_text(path)
+        if value:
+            return value
+    return ""
+
+
+def find_amdgpu_device():
+    for card in sorted(glob.glob("/sys/class/drm/card[0-9]*")):
+        device = os.path.join(card, "device")
+        if os.path.exists(os.path.join(device, "gpu_busy_percent")):
+            return device
+    return ""
+
+
+def build_xml():
+    device = find_amdgpu_device()
+    if not device:
+        return None
+
+    hwmon_dirs = sorted(glob.glob(os.path.join(device, "hwmon", "hwmon*")))
+    hwmon = hwmon_dirs[0] if hwmon_dirs else device
+
+    busy = read_int(os.path.join(device, "gpu_busy_percent"))
+    util = "%d %%" % busy if busy is not None else "N/A"
+
+    temp_mc = read_int(os.path.join(hwmon, "temp1_input"))
+    temp = "%d C" % (temp_mc // 1000) if temp_mc is not None else "N/A"
+
+    power_uw = read_int(os.path.join(hwmon, "power1_input"))
+    power = "%.2f W" % (power_uw / 1000000.0) if power_uw is not None else "N/A"
+
+    vram_total = read_int(os.path.join(device, "mem_info_vram_total"))
+    vram_used = read_int(os.path.join(device, "mem_info_vram_used"))
+    if vram_total is not None:
+        total = "%d MB" % (vram_total // 1048576)
+        used = "%d MB" % ((vram_used or 0) // 1048576)
+        free = "%d MB" % ((vram_total - (vram_used or 0)) // 1048576)
+    else:
+        total = used = free = "N/A"
+
+    bus_id = os.path.basename(os.path.realpath(device))
+    vendor = read_text(os.path.join(device, "vendor")).lower()
+    dev_id = read_text(os.path.join(device, "device")).lower()
+    product = PRODUCT_NAMES.get(dev_id, "AMD Radeon Graphics")
+    if vendor and vendor != "0x1002":
+        product = "AMD / " + product
+
+    driver = read_first(
+        [
+            os.path.join(device, "driver", "module", "version"),
+        ]
+    ) or platform.release()
+
+    timestamp = time.strftime("%a %b %d %H:%M:%S %Y")
+
+    return """<?xml version="1.0"?>
+<!DOCTYPE nvidia_smi_log SYSTEM "nvsmi_device_v11.dtd">
+<nvidia_smi_log>
+<Timestamp>{timestamp}</Timestamp>
+<driver_version>{driver}</driver_version>
+<cuda_version>N/A</cuda_version>
+<attached_gpus>1</attached_gpus>
+<gpu id="{bus_id}">
+<product_name>{product}</product_name>
+<product_brand>AMD</product_brand>
+<product_architecture>GCN</product_architecture>
+<display_mode>Enabled</display_mode>
+<display_active>Enabled</display_active>
+<persistence_mode>Enabled</persistence_mode>
+<ecc_mode><current_ecc>Disabled</current_ecc><pending_ecc>Disabled</pending_ecc></ecc_mode>
+<fan_speed>N/A</fan_speed>
+<temperature><gpu_temp>{temp}</gpu_temp></temperature>
+<performance_state>N/A</performance_state>
+<power_readings><power_state>Active</power_state><power_draw>{power}</power_draw><max_power_limit>N/A</max_power_limit></power_readings>
+<gpu_power_readings><power_draw>{power}</power_draw><max_power_limit>N/A</max_power_limit></gpu_power_readings>
+<fb_memory_usage><total>{total}</total><used>{used}</used><free>{free}</free><reserved>N/A</reserved></fb_memory_usage>
+<utilization><gpu_util>{util}</gpu_util><memory_util>N/A</memory_util></utilization>
+<compute_mode>Default</compute_mode>
+<mig_mode><current_mig>Disabled</current_mig><pending_mig>Disabled</pending_mig></mig_mode>
+<processes></processes>
+</gpu>
+</nvidia_smi_log>
+""".format(
+        timestamp=escape(timestamp),
+        driver=escape(driver),
+        bus_id=escape(bus_id),
+        product=escape(product),
+        temp=escape(temp),
+        power=escape(power),
+        total=escape(total),
+        used=escape(used),
+        free=escape(free),
+        util=escape(util),
+    )
+
+
+def main():
+    args = sys.argv[1:]
+
+    # The only command 1Panel v1 executes and parses.
+    if "-q" in args and "-x" in args:
+        xml = build_xml()
+        if xml is None:
+            sys.stderr.write("no amdgpu device found\n")
+            return 1
+        sys.stdout.write(xml)
+        return 0
+
+    sys.stderr.write(
+        "This is an AMD GPU compatibility shim for 1Panel only. "
+        "NVIDIA commands are not supported on this machine.\n"
+    )
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
